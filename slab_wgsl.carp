@@ -1,0 +1,180 @@
+;; =============================================================================
+;; carp-slab / slab_wgsl.carp
+;; Composable Dawn/Tint-Strict WGSL Atomic Pool & Telemetry Snippet Generators:
+;;   1. `ring-allocator-wgsl`          — Backward-compatible head/tail ring allocator
+;;   2. `cas-directory-allocator-wgsl` — Contention-safe 3-state CAS (`EMPTY -> CLAIM -> slot`)
+;;                                       directory allocator gated by `alloc_used` + `pool_full`
+;;                                       with pre-scrubbed barrier-safe slot release
+;;   3. `split52-telemetry-wgsl`       — 52-bit split-word (`& 4095u`, `>> 12u`) GPU atomic
+;;                                       Q12 telemetry helpers (paired with `RingPool.reconstruct-split52`)
+;; =============================================================================
+
+(defmodule SlabWGSL
+  ;; 1. Backward-compatible lock-free GPU atomic ring allocator helpers matching `RingPool`
+  ;;    for any power-of-two capacity `cap-pow2` (e.g. 4096, 16384, 65536).
+  (defn ring-allocator-wgsl [queue-var-name cap-pow2]
+    (let [cap  (cslab-next-pow2 (if (> cap-pow2 4) cap-pow2 4))
+          mask (- cap 1)
+          caps (Int.str cap)
+          msks (Int.str mask)
+          qv   (String.copy queue-var-name)]
+      (String.concat &[
+        @"// --- carp-slab: GPU Atomic RingPool (" (String.copy &caps) @" slots, mask " (String.copy &msks) @") ---\n"
+        @"const CSLAB_RING_CAP:  u32 = " (String.copy &caps) @"u;\n"
+        @"const CSLAB_RING_MASK: u32 = " (String.copy &msks) @"u;\n\n"
+        @"fn cslab_alloc_slot() -> u32 {\n"
+        @"    let h = atomicAdd(&" (String.copy &qv) @".alloc_ctrl[0], 1u);\n"
+        @"    let t = atomicLoad(&" (String.copy &qv) @".alloc_ctrl[1]);\n"
+        @"    if (h >= t) {\n"
+        @"        atomicSub(&" (String.copy &qv) @".alloc_ctrl[0], 1u);\n"
+        @"        return 0u;\n"
+        @"    }\n"
+        @"    return " (String.copy &qv) @".free_ring[h & CSLAB_RING_MASK];\n"
+        @"}\n\n"
+        @"fn cslab_free_slot(slot_id: u32) {\n"
+        @"    if (slot_id == 0u || slot_id >= CSLAB_RING_CAP) { return; }\n"
+        @"    let t = atomicAdd(&" (String.copy &qv) @".alloc_ctrl[1], 1u);\n"
+        @"    " (String.copy &qv) @".free_ring[t & CSLAB_RING_MASK] = slot_id;\n"
+        @"}\n\n"
+        @"fn cslab_reset_ring_item(idx: u32) {\n"
+        @"    if (idx < CSLAB_RING_MASK) {\n"
+        @"        " (String.copy &qv) @".free_ring[idx] = idx + 1u;\n"
+        @"    }\n"
+        @"    if (idx == 0u) {\n"
+        @"        atomicStore(&" (String.copy &qv) @".alloc_ctrl[0], 0u);\n"
+        @"        atomicStore(&" (String.copy &qv) @".alloc_ctrl[1], CSLAB_RING_MASK);\n"
+        @"    }\n"
+        @"}\n"
+      ])))
+
+  ;; 2. Safer lock-free 3-state CAS directory allocator over `var<storage, read_write> <nav>: array<atomic<u32>>`:
+  ;;    - `CSLAB_EMPTY_SLOT (0xFFFFFFFFu) -> CSLAB_CLAIM_SLOT (0xFFFFFFFEu) -> slot` via `atomicCompareExchangeWeak`
+  ;;    - Gated by dedicated `alloc_used` (`nav[10]`) + `pool_full` flag (`nav[3]`) BEFORE popping `free_head` (`nav[8]`),
+  ;;      eliminating `atomicSub(&head, 1u)` ring-index races under heavy multi-workgroup contention!
+  ;;    - Pre-scrubbed barrier-safe slot release (`cslab_release_scrubbed_slot`) called by `tid == 0u` AFTER
+  ;;      all workgroup threads finish zeroing slot data and pass a `workgroupBarrier()`.
+  ;;
+  ;;    Navigation Buffer Layout (`nav: array<atomic<u32>>`):
+  ;;      [0..3]                 : ping-0 IndirectDispatchArgs (`[0]=wg_x`, `[1]=1`, `[2]=1`, `[3]=pool_full`)
+  ;;      [4..7]                 : ping-1 IndirectDispatchArgs (`[4]=wg_x`, `[5]=1`, `[6]=1`, `[7]=pad`)
+  ;;      [8]                    : `free_head` (monotonic ring pop index)
+  ;;      [9]                    : `free_tail` (monotonic ring push index)
+  ;;      [10]                   : `alloc_used` (live allocated slots `0 .. cap`)
+  ;;      [11..15]               : reserved / user counters
+  ;;      [16 .. 16+mb)          : `active_list` ping 0
+  ;;      [16+mb .. 16+2*mb)     : `active_list` ping 1
+  ;;      [16+2*mb .. 16+3*mb)   : `free_ring` (`0 .. mb-1`)
+  ;;      [16+3*mb .. 16+4*mb)   : `slot_flags` (`bit 0 = occupied`, `bit 1 = border-active`)
+  ;;      [16+4*mb .. +dir_vox)  : 3D spatial page directory (`CSLAB_EMPTY_SLOT`, `CSLAB_CLAIM_SLOT`, or `0..mb-1`)
+  (defn cas-directory-allocator-wgsl [nav-var-name cap-pow2]
+    (let [cap  (cslab-next-pow2 (if (> cap-pow2 4) cap-pow2 4))
+          mask (- cap 1)
+          caps (Int.str cap)
+          msks (Int.str mask)
+          nv   (String.copy nav-var-name)]
+      (String.concat &[
+        @"// --- carp-slab: 3-State CAS Directory Allocator (" (String.copy &caps) @" slots, mask " (String.copy &msks) @") ---\n"
+        @"const CSLAB_EMPTY_SLOT: u32 = 0xFFFFFFFFu;\n"
+        @"const CSLAB_CLAIM_SLOT: u32 = 0xFFFFFFFEu;\n"
+        @"const CSLAB_CAS_CAP:    u32 = " (String.copy &caps) @"u;\n"
+        @"const CSLAB_CAS_MASK:   u32 = " (String.copy &msks) @"u;\n\n"
+        @"fn cslab_act_off(mb: u32, ping: u32) -> u32 {\n"
+        @"    return 16u + select(0u, mb, ping != 0u);\n"
+        @"}\n\n"
+        @"fn cslab_free_off(mb: u32) -> u32 {\n"
+        @"    return 16u + 2u * mb;\n"
+        @"}\n\n"
+        @"fn cslab_flags_off(mb: u32) -> u32 {\n"
+        @"    return 16u + 3u * mb;\n"
+        @"}\n\n"
+        @"fn cslab_dir_off(mb: u32) -> u32 {\n"
+        @"    return 16u + 4u * mb;\n"
+        @"}\n\n"
+        @"fn cslab_init_cas_nav_item(idx: u32, dir_vox: u32) {\n"
+        @"    if (idx == 0u) {\n"
+        @"        atomicStore(&" (String.copy &nv) @"[0], 0u);\n"
+        @"        atomicStore(&" (String.copy &nv) @"[1], 1u);\n"
+        @"        atomicStore(&" (String.copy &nv) @"[2], 1u);\n"
+        @"        atomicStore(&" (String.copy &nv) @"[3], 0u);\n"
+        @"        atomicStore(&" (String.copy &nv) @"[4], 0u);\n"
+        @"        atomicStore(&" (String.copy &nv) @"[5], 1u);\n"
+        @"        atomicStore(&" (String.copy &nv) @"[6], 1u);\n"
+        @"        atomicStore(&" (String.copy &nv) @"[7], 0u);\n"
+        @"        atomicStore(&" (String.copy &nv) @"[8], 0u);\n"
+        @"        atomicStore(&" (String.copy &nv) @"[9], 0u);\n"
+        @"        atomicStore(&" (String.copy &nv) @"[10], 0u);\n"
+        @"        for (var k = 11u; k < 16u; k = k + 1u) {\n"
+        @"            atomicStore(&" (String.copy &nv) @"[k], 0u);\n"
+        @"        }\n"
+        @"    }\n"
+        @"    if (idx < CSLAB_CAS_CAP) {\n"
+        @"        atomicStore(&" (String.copy &nv) @"[cslab_act_off(CSLAB_CAS_CAP, 0u) + idx], 0u);\n"
+        @"        atomicStore(&" (String.copy &nv) @"[cslab_act_off(CSLAB_CAS_CAP, 1u) + idx], 0u);\n"
+        @"        atomicStore(&" (String.copy &nv) @"[cslab_free_off(CSLAB_CAS_CAP) + idx], idx);\n"
+        @"        atomicStore(&" (String.copy &nv) @"[cslab_flags_off(CSLAB_CAS_CAP) + idx], 0u);\n"
+        @"    }\n"
+        @"    if (idx < dir_vox) {\n"
+        @"        atomicStore(&" (String.copy &nv) @"[cslab_dir_off(CSLAB_CAS_CAP) + idx], CSLAB_EMPTY_SLOT);\n"
+        @"    }\n"
+        @"}\n\n"
+        @"fn cslab_try_claim_dir_slot(dir_rel_idx: u32, packed_coord: u32, dst_ping: u32) -> u32 {\n"
+        @"    let pt_i = cslab_dir_off(CSLAB_CAS_CAP) + dir_rel_idx;\n"
+        @"    if (atomicLoad(&" (String.copy &nv) @"[pt_i]) != CSLAB_EMPTY_SLOT) {\n"
+        @"        return CSLAB_EMPTY_SLOT;\n"
+        @"    }\n"
+        @"    let cas = atomicCompareExchangeWeak(&" (String.copy &nv) @"[pt_i], CSLAB_EMPTY_SLOT, CSLAB_CLAIM_SLOT);\n"
+        @"    if (!cas.exchanged) {\n"
+        @"        return CSLAB_EMPTY_SLOT;\n"
+        @"    }\n"
+        @"    let used = atomicAdd(&" (String.copy &nv) @"[10], 1u);\n"
+        @"    if (used >= CSLAB_CAS_CAP) {\n"
+        @"        atomicSub(&" (String.copy &nv) @"[10], 1u);\n"
+        @"        atomicStore(&" (String.copy &nv) @"[3], 1u);\n"
+        @"        atomicStore(&" (String.copy &nv) @"[pt_i], CSLAB_EMPTY_SLOT);\n"
+        @"        return CSLAB_EMPTY_SLOT;\n"
+        @"    }\n"
+        @"    let pop_i = atomicAdd(&" (String.copy &nv) @"[8], 1u) & CSLAB_CAS_MASK;\n"
+        @"    let slot  = atomicLoad(&" (String.copy &nv) @"[cslab_free_off(CSLAB_CAS_CAP) + pop_i]);\n"
+        @"    atomicStore(&" (String.copy &nv) @"[cslab_flags_off(CSLAB_CAS_CAP) + slot], 0u);\n"
+        @"    atomicStore(&" (String.copy &nv) @"[pt_i], slot);\n"
+        @"    let hdr_i = select(0u, 4u, dst_ping != 0u);\n"
+        @"    let dst   = atomicAdd(&" (String.copy &nv) @"[hdr_i], 1u);\n"
+        @"    atomicStore(&" (String.copy &nv) @"[cslab_act_off(CSLAB_CAS_CAP, dst_ping) + dst], packed_coord);\n"
+        @"    return slot;\n"
+        @"}\n\n"
+        @"// Must be invoked by a single leader thread (`tid == 0u`) AFTER all workgroup threads\n"
+        @"// scrub the slot's voxel/atlas payload and synchronize via `workgroupBarrier()`!\n"
+        @"fn cslab_release_scrubbed_slot(dir_rel_idx: u32, slot: u32) {\n"
+        @"    if (slot >= CSLAB_CAS_CAP) {\n"
+        @"        return;\n"
+        @"    }\n"
+        @"    let pt_i = cslab_dir_off(CSLAB_CAS_CAP) + dir_rel_idx;\n"
+        @"    atomicStore(&" (String.copy &nv) @"[cslab_flags_off(CSLAB_CAS_CAP) + slot], 0u);\n"
+        @"    atomicStore(&" (String.copy &nv) @"[pt_i], CSLAB_EMPTY_SLOT);\n"
+        @"    let push_i = atomicAdd(&" (String.copy &nv) @"[9], 1u) & CSLAB_CAS_MASK;\n"
+        @"    atomicStore(&" (String.copy &nv) @"[cslab_free_off(CSLAB_CAS_CAP) + push_i], slot);\n"
+        @"    atomicSub(&" (String.copy &nv) @"[10], 1u);\n"
+        @"}\n"
+      ])))
+
+  ;; 3. 52-bit Split-Word (`& 4095u`, `>> 12u`) GPU Atomic Telemetry Helpers
+  ;;    Eliminates 32-bit fixed-point global `atomicAdd` overflow across 1024^3+ grids
+  ;;    without requiring 64-bit GPU atomics. Reconstruct on CPU via `RingPool.reconstruct-split52`.
+  (defn split52-telemetry-wgsl [stats-var-name]
+    (let [sv (String.copy stats-var-name)]
+      (String.concat &[
+        @"// --- carp-slab: 52-Bit Split-Word (Q12 lo + u32 hi) GPU Atomic Telemetry ---\n"
+        @"const CSLAB_Q12_SCALE: f32 = 4096.0;\n"
+        @"const CSLAB_Q12_MASK:  u32 = 4095u;\n"
+        @"const CSLAB_Q12_SHIFT: u32 = 12u;\n\n"
+        @"fn cslab_quantize_q12(val: f32) -> u32 {\n"
+        @"    return u32(max(0.0, val) * CSLAB_Q12_SCALE + 0.5);\n"
+        @"}\n\n"
+        @"fn cslab_atomic_add_split52(lo_idx: u32, hi_idx: u32, wg_q12_sum: u32) {\n"
+        @"    if (wg_q12_sum > 0u) {\n"
+        @"        atomicAdd(&" (String.copy &sv) @"[lo_idx], wg_q12_sum & CSLAB_Q12_MASK);\n"
+        @"        atomicAdd(&" (String.copy &sv) @"[hi_idx], wg_q12_sum >> CSLAB_Q12_SHIFT);\n"
+        @"    }\n"
+        @"}\n"
+      ])))
+)

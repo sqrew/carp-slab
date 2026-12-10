@@ -1,0 +1,233 @@
+;; =============================================================================
+;; carp-slab / test/slab_test.carp
+;; `--log-memory` Unit, Split-52 Telemetry & Live RX 580 WGPU Pipeline Tests
+;; =============================================================================
+
+(load "Test.carp")
+(load "WGPU.carp")
+(use Test)
+(load "../carp-slab.carp")
+
+(defn approx= [a b eps]
+  (< (Double.abs (- a b)) eps))
+
+(defn build-ring-shader []
+  (String.concat &[
+    @"struct RingQueue {\n"
+    @"    alloc_ctrl: array<atomic<u32>, 2>,\n"
+    @"    free_ring:  array<u32, 1024>,\n"
+    @"}\n"
+    @"@group(0) @binding(0) var<storage, read_write> queues: RingQueue;\n"
+    @"@group(0) @binding(1) var<storage, read_write> out_slots: array<u32>;\n\n"
+    (SlabWGSL.ring-allocator-wgsl "queues" 1024)
+    @"\n@compute @workgroup_size(64, 1, 1)\n"
+    @"fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {\n"
+    @"    let idx = gid.x;\n"
+    @"    if (idx < 64u) {\n"
+    @"        let s = cslab_alloc_slot();\n"
+    @"        out_slots[idx] = s;\n"
+    @"        if ((idx & 1u) == 1u) {\n"
+    @"            cslab_free_slot(s);\n"
+    @"        }\n"
+    @"    }\n"
+    @"}\n"
+  ]))
+
+(defn build-cas-and-split52-shader []
+  (String.concat &[
+    @"@group(0) @binding(0) var<storage, read_write> nav_rw: array<atomic<u32>>;\n"
+    @"@group(0) @binding(1) var<storage, read_write> payload_rw: array<vec4<f32>>;\n"
+    @"@group(0) @binding(2) var<storage, read_write> stats_rw: array<atomic<u32>>;\n\n"
+    @"var<workgroup> wg_q12: array<u32, 64>;\n\n"
+    (SlabWGSL.cas-directory-allocator-wgsl "nav_rw" 4096)
+    @"\n"
+    (SlabWGSL.split52-telemetry-wgsl "stats_rw")
+    @"\n@compute @workgroup_size(64, 1, 1)\n"
+    @"fn cs_main(\n"
+    @"    @builtin(local_invocation_id) lid: vec3<u32>,\n"
+    @"    @builtin(workgroup_id)        wid: vec3<u32>\n"
+    @") {\n"
+    @"    let tid = lid.x;\n"
+    @"    var slot = CSLAB_EMPTY_SLOT;\n"
+    @"    if (tid == 0u) {\n"
+    @"        cslab_init_cas_nav_item(wid.x, 512u);\n"
+    @"        slot = cslab_try_claim_dir_slot(wid.x & 511u, wid.x, 0u);\n"
+    @"    }\n"
+    @"    wg_q12[tid] = cslab_quantize_q12(f32(tid) * 0.125);\n"
+    @"    if (tid == 0u) {\n"
+    @"        wg_q12[0] = wg_q12[0] + select(0u, 4096u, slot < CSLAB_CAS_CAP);\n"
+    @"    }\n"
+    @"    workgroupBarrier();\n"
+    @"    for (var s = 32u; s > 0u; s = s >> 1u) {\n"
+    @"        if (tid < s) {\n"
+    @"            wg_q12[tid] = wg_q12[tid] + wg_q12[tid + s];\n"
+    @"        }\n"
+    @"        workgroupBarrier();\n"
+    @"    }\n"
+    @"    // Pre-scrub payload across all threads, synchronize, then release on leader thread!\n"
+    @"    payload_rw[(wid.x << 6u) + tid] = vec4<f32>(0.0);\n"
+    @"    workgroupBarrier();\n"
+    @"    if (tid == 0u) {\n"
+    @"        cslab_atomic_add_split52(0u, 1u, wg_q12[0]);\n"
+    @"        if (slot < CSLAB_CAS_CAP) {\n"
+    @"            cslab_release_scrubbed_slot(wid.x & 511u, slot);\n"
+    @"        }\n"
+    @"    }\n"
+    @"}\n"
+  ]))
+
+(defn main []
+  (let [state (Test.State.init 0 0)]
+    (do
+      ;; 1. SlabPool: 3-word stride (12-byte nodes), 64 size classes, split/merge churn
+      (let [pool (SlabPool.new 3 64 32)]
+        (do
+          (set! state (Test.assert-equal &state 0 @(SlabPool.live-slots &pool)
+                        "SlabPool starts with 0 live slots"))
+          (set! state (Test.assert-equal &state 1 @(SlabPool.slot-top &pool)
+                        "SlabPool reserves slot 0 as NULL sentinel"))
+          (set! state (Test.assert-equal &state 0 (SlabPool.alloc! &pool 0)
+                        "SlabPool rejects 0-length run"))
+          (set! state (Test.assert-equal &state 0 (SlabPool.alloc! &pool 65)
+                        "SlabPool rejects > max-class run"))
+
+          ;; Grow Sparse Rank Run 1 -> 2 -> 3 -> 2 -> 1 -> 0 and verify O(1) bucket recycling
+          (let [r1 (SlabPool.insert-slot-in-run! &pool 0 0 0)]
+            (do
+              (SlabPool.write-word! &pool r1 0 (cslab-i2u 111))
+              (SlabPool.write-word! &pool r1 2 (cslab-i2u 999))
+              (let [r2 (SlabPool.insert-slot-in-run! &pool r1 1 0)]
+                (do
+                  (SlabPool.write-word! &pool r2 0 (cslab-i2u 222))
+                  (set! state (Test.assert-equal &state 222 (cslab-u2i (SlabPool.read-word &pool r2 0))
+                                "Inserted rank-0 slot holds new word"))
+                  (set! state (Test.assert-equal &state 111 (cslab-u2i (SlabPool.read-word &pool (+ r2 1) 0))
+                                "Shifted rank-1 slot preserved word 0"))
+                  (set! state (Test.assert-equal &state 999 (cslab-u2i (SlabPool.read-word &pool (+ r2 1) 2))
+                                "Shifted rank-1 slot preserved word 2"))
+                  (set! state (Test.assert-equal &state 2 @(SlabPool.live-slots &pool)
+                                "Old run-1 freed during insert-slot-in-run!"))
+
+                  ;; Re-allocating class 1 must reuse r1 without bumping slot-top!
+                  (let [top-before @(SlabPool.slot-top &pool)
+                        reused     (SlabPool.alloc! &pool 1)]
+                    (do
+                      (set! state (Test.assert-equal &state r1 reused
+                                    "Class-1 bucket recycles freed slot r1 in O(1)"))
+                      (set! state (Test.assert-equal &state top-before @(SlabPool.slot-top &pool)
+                                    "Recycled allocation causes 0 high-water growth"))
+                      (set! state (Test.assert-equal &state 0 (cslab-u2i (SlabPool.read-word &pool reused 0))
+                                    "Recycled slot is cleanly zero-initialized"))
+                      (SlabPool.free! &pool reused 1)))
+
+                  ;; Shrink r2 (len 2) -> r1b (len 1) -> 0
+                  (let [r1b (SlabPool.remove-slot-in-run! &pool r2 2 0)]
+                    (do
+                      (set! state (Test.assert-equal &state 111 (cslab-u2i (SlabPool.read-word &pool r1b 0))
+                                    "Removing rank-0 preserves rank-1 element"))
+                      (let [r0 (SlabPool.remove-slot-in-run! &pool r1b 1 0)]
+                        (do
+                          (set! state (Test.assert-equal &state 0 r0
+                                        "Removing last element returns NULL slot 0"))
+                          (set! state (Test.assert-equal &state 0 @(SlabPool.live-slots &pool)
+                                        "All SlabPool slots freed cleanly"))))))))))
+
+          ;; Force dynamic backing buffer growth across 100 class-16 runs (1600 slots * 3 words)
+          (let [handles (Array.allocate 100)]
+            (do
+              (for [i 0 100]
+                (let [s (SlabPool.alloc! &pool 16)]
+                  (do
+                    (SlabPool.fill-slot! &pool s (cslab-i2u (+ i 1)))
+                    (Array.aset-uninitialized! &handles i s))))
+              (set! state (Test.assert-equal &state 1600 @(SlabPool.live-slots &pool)
+                            "100 x 16-slot runs tracked after buffer growth"))
+              (set! state (Test.assert-equal &state 77 (cslab-u2i (SlabPool.read-word &pool @(Array.unsafe-nth &handles 76) 2))
+                            "Data intact across 2x buffer reallocations"))
+              (for [i 0 100]
+                (SlabPool.free! &pool @(Array.unsafe-nth &handles i) 16))
+              (set! state (Test.assert-equal &state 0 @(SlabPool.live-slots &pool)
+                            "All 1600 grown slots returned to class-16 freelist"))))))
+
+      ;; 2. RingPool: 64-word brick pool with power-of-two wraparound churn
+      (let [rpool (RingPool.new 64 16)]
+        (do
+          (set! state (Test.assert-equal &state 15 (RingPool.usable-capacity &rpool)
+                        "RingPool(16) exposes 15 non-null slots 1..15"))
+          (let [ids (Array.allocate 15)]
+            (do
+              (for [i 0 15]
+                (let [id (RingPool.alloc! &rpool)]
+                  (do
+                    (RingPool.write-word! &rpool id 63 (cslab-i2u (+ id 500)))
+                    (Array.aset-uninitialized! &ids i id))))
+              (set! state (Test.assert-equal &state 0 (RingPool.available &rpool)
+                            "RingPool exhausted after 15 allocations"))
+              (set! state (Test.assert-equal &state 0 (RingPool.alloc! &rpool)
+                            "Exhausted RingPool returns sentinel 0 without corrupting head"))
+              (for [k 0 40]
+                (let [idx  (Int.mod k 15)
+                      old  @(Array.unsafe-nth &ids idx)
+                      _    (RingPool.free! &rpool old)
+                      nw   (RingPool.alloc! &rpool)]
+                  (Array.aset! &ids idx nw)))
+              (set! state (Test.assert-equal &state 15 (RingPool.live-count &rpool)
+                            "RingPool wraparound churn preserves exact live count"))
+              (for [i 0 15]
+                (RingPool.free! &rpool @(Array.unsafe-nth &ids i)))
+              (set! state (Test.assert-equal &state 0 (RingPool.live-count &rpool)
+                            "All RingPool slots freed cleanly"))))))
+
+      ;; 3. Split-52 Telemetry: Q12 accumulation & exact IEEE-754 52-bit Double reconstruction
+      ;;    Test sum exceeding 32-bit Q12 range (> 1,048,576.0 total mass across 5,000 workgroups!)
+      (let [stats (Array.replicate 4 &(Uint32.from-long 0l))
+            exact-acc 0.0]
+        (do
+          (for [wg 0 5000]
+            (let [val (+ 312.75 (* 0.0625 (Double.from-int (Int.bit-and wg 15))))
+                  q12 (RingPool.quantize-q12 val)]
+              (do
+                (set! exact-acc (+ exact-acc val))
+                (RingPool.accumulate-split52! &stats 0 1 q12))))
+          (let [recon (RingPool.reconstruct-split52 @(Array.unsafe-nth &stats 0)
+                                                    @(Array.unsafe-nth &stats 1))]
+            (set! state (Test.assert-true &state (approx= recon exact-acc 0.000001)
+                          "Split-52 telemetry reconstructs >1.5M mass across 5000 workgroups without u32 overflow")))))
+
+      ;; 4. SlabWGSL & Live RX 580 WGPU Compute Pipeline Compilation Verification
+      (let [ring-wgsl (build-ring-shader)
+            cas-wgsl  (build-cas-and-split52-shader)]
+        (do
+          (set! state (Test.assert-true &state (> (String.length &ring-wgsl) 300)
+                        "SlabWGSL.ring-allocator-wgsl emits valid WGSL"))
+          (set! state (Test.assert-true &state (> (String.length &cas-wgsl) 800)
+                        "SlabWGSL.cas-directory-allocator-wgsl + split52-telemetry-wgsl emits valid WGSL"))
+          (match (WGPU.create-context)
+            (Result.Error e)
+              (do
+                (IO.println &(String.concat &[@"WGPU context error: " e]))
+                (set! state (Test.assert-true &state false "WGPU context creation must succeed on RX 580")))
+            (Result.Success ctx)
+              (do
+                (match (WGPU.create-pipeline ctx &ring-wgsl "cs_main")
+                  (Result.Error e)
+                    (do
+                      (IO.println &(String.concat &[@"Ring shader error: " e]))
+                      (set! state (Test.assert-true &state false "Ring allocator WGSL compiles on RX 580")))
+                  (Result.Success p1)
+                    (do
+                      (set! state (Test.assert-true &state true "Ring allocator WGSL compiled on RX 580"))
+                      (WGPU.free-pipeline p1)))
+                (match (WGPU.create-pipeline ctx &cas-wgsl "cs_main")
+                  (Result.Error e)
+                    (do
+                      (IO.println &(String.concat &[@"CAS/Split52 shader error: " e]))
+                      (set! state (Test.assert-true &state false "CAS directory + Split-52 WGSL compiles on RX 580")))
+                  (Result.Success p2)
+                    (do
+                      (set! state (Test.assert-true &state true "3-state CAS directory + Split-52 WGSL compiled on RX 580"))
+                      (WGPU.free-pipeline p2)))
+                (WGPU.free-context ctx)))))
+
+      (Test.print-test-results &state)
+      (if (> @(Test.State.failed &state) 0) 1 0))))

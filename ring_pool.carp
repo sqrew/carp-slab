@@ -1,0 +1,135 @@
+;; =============================================================================
+;; carp-slab / ring_pool.carp
+;; Fixed-Stride Power-of-Two Lock-Free-Layout Ring Pool (`RingPool`)
+;;
+;; Matches the exact GPU SSBO free-ring layout (`free_head`, `free_tail`,
+;; `free_ring[cap_pow2]`, `words[cap_pow2 * slot_words]`).
+;; Slot `0` is reserved as a zeroed NULL sentinel (`1 .. cap_pow2 - 1` usable).
+;; =============================================================================
+
+(deftype RingPool [
+  words      (Array Uint32) ;; `cap-pow2 * slot-words` contiguous `Uint32` words
+  free-ring  (Array Uint32) ;; `cap-pow2` ring buffer of free slot IDs (`1 .. cap-pow2 - 1`)
+  slot-words Int            ;; Words per slot/brick (e.g. 64, 128, 256)
+  cap-pow2   Int            ;; Power-of-two slot capacity (>= 4)
+  mask       Int            ;; `cap-pow2 - 1`
+  head       Int            ;; Monotonic dequeue counter
+  tail       Int            ;; Monotonic enqueue counter (`tail - head` = available free slots)
+])
+
+(defmodule RingPool
+  (defn- u32-zero [] (Uint32.from-long 0l))
+
+  (defn new [slot-words requested-cap]
+    (let [sw   (if (> slot-words 1) slot-words 1)
+          cap  (cslab-next-pow2 (if (> requested-cap 4) requested-cap 4))
+          msk  (- cap 1)
+          wbuf (Array.replicate (* cap sw) &(u32-zero))
+          ring (Array.replicate cap &(u32-zero))]
+      (do
+        ;; Populate slots `1 .. cap - 1` into `free-ring[0 .. cap - 2]`
+        (for [i 0 msk]
+          (Array.aset! &ring i (cslab-i2u (+ i 1))))
+        (RingPool.init wbuf ring sw cap msk 0 msk))))
+
+  (defn reset! [pool]
+    (let [sw  @(RingPool.slot-words pool)
+          cap @(RingPool.cap-pow2 pool)
+          msk @(RingPool.mask pool)]
+      (do
+        (cslab-zero! (cslab-arr-ptr (RingPool.words pool)) 0 (* cap sw))
+        (for [i 0 msk]
+          (Array.aset! (RingPool.free-ring pool) i (cslab-i2u (+ i 1))))
+        (Array.aset! (RingPool.free-ring pool) msk (u32-zero))
+        (RingPool.set-head! pool 0)
+        (RingPool.set-tail! pool msk))))
+
+  (defn available [pool]
+    (- @(RingPool.tail pool) @(RingPool.head pool)))
+
+  (defn usable-capacity [pool]
+    @(RingPool.mask pool))
+
+  (defn live-count [pool]
+    (- @(RingPool.mask pool) (available pool)))
+
+  ;; O(1) ring pop; zeroes the slot before returning (`0` if exhausted).
+  (defn alloc! [pool]
+    (let [h @(RingPool.head pool)
+          t @(RingPool.tail pool)]
+      (if (>= h t)
+        0
+        (let [idx  (Int.bit-and h @(RingPool.mask pool))
+              slot (cslab-u2i @(Array.unsafe-nth (RingPool.free-ring pool) idx))
+              sw   @(RingPool.slot-words pool)]
+          (do
+            (RingPool.set-head! pool (+ h 1))
+            (cslab-zero! (cslab-arr-ptr (RingPool.words pool)) (* slot sw) sw)
+            slot)))))
+
+  ;; O(1) ring push; ignores out-of-range or NULL (`0`) slots.
+  (defn free! [pool slot]
+    (let [cap @(RingPool.cap-pow2 pool)]
+      (when (and (>= slot 1) (< slot cap))
+        (let [t   @(RingPool.tail pool)
+              h   @(RingPool.head pool)
+              msk @(RingPool.mask pool)]
+          (when (< (- t h) msk)
+            (let [idx (Int.bit-and t msk)
+                  sw  @(RingPool.slot-words pool)]
+              (do
+                (cslab-zero! (cslab-arr-ptr (RingPool.words pool)) (* slot sw) sw)
+                (Array.aset! (RingPool.free-ring pool) idx (cslab-i2u slot))
+                (RingPool.set-tail! pool (+ t 1)))))))))
+
+  (defn word-offset [pool slot]
+    (* slot @(RingPool.slot-words pool)))
+
+  (defn read-word [pool slot sub-word]
+    @(Array.unsafe-nth (RingPool.words pool) (+ (* slot @(RingPool.slot-words pool)) sub-word)))
+
+  (defn write-word! [pool slot sub-word val]
+    (Array.aset! (RingPool.words pool) (+ (* slot @(RingPool.slot-words pool)) sub-word) val))
+
+  (defn zero-slot! [pool slot]
+    (let [sw @(RingPool.slot-words pool)]
+      (cslab-zero! (cslab-arr-ptr (RingPool.words pool)) (* slot sw) sw)))
+
+  (defn fill-slot! [pool slot val]
+    (let [sw @(RingPool.slot-words pool)]
+      (cslab-fill! (cslab-arr-ptr (RingPool.words pool)) (* slot sw) sw val)))
+
+  (defn raw-ptr [pool]
+    (cslab-arr-ptr (RingPool.words pool)))
+
+  (defn ring-ptr [pool]
+    (cslab-arr-ptr (RingPool.free-ring pool)))
+
+  (defn byte-size [pool]
+    (* (Array.length (RingPool.words pool)) 4))
+
+  ;; Quantize a non-negative scalar into Q12 fixed-point (`u32(max(0.0, val) * 4096.0 + 0.5)`),
+  ;; matching WGSL `cslab_quantize_q12` workgroup telemetry reduction units.
+  (deftemplate quantize-q12 (Fn [Double] Uint32)
+    "uint32_t $NAME(double v)"
+    "$DECL { return cslab_quantize_q12(v); }")
+
+  ;; Reconstruct exact IEEE-754 52-bit `Double` sum from split GPU `atomic<u32>` telemetry words:
+  ;;   `lo-q12` = sum of `(wg_q12 & 4095u)` across all workgroups
+  ;;   `hi-int` = sum of `(wg_q12 >> 12u)` across all workgroups
+  (deftemplate reconstruct-split52 (Fn [Uint32 Uint32] Double)
+    "double $NAME(uint32_t lo, uint32_t hi)"
+    "$DECL { return cslab_reconstruct_split52(lo, hi); }")
+
+  ;; CPU reference accumulator matching WGSL `cslab_atomic_add_split52(lo_idx, hi_idx, wg_q12_sum)`
+  (defn accumulate-split52! [stats-words lo-idx hi-idx wg-q12-sum]
+    (let [z (u32-zero)]
+      (when (not (Uint32.= wg-q12-sum z))
+        (let [lo-part (Uint32.bit-and wg-q12-sum (cslab-i2u 4095))
+              hi-part (Uint32.bit-shift-right wg-q12-sum (cslab-i2u 12))
+              cur-lo  @(Array.unsafe-nth stats-words lo-idx)
+              cur-hi  @(Array.unsafe-nth stats-words hi-idx)]
+          (do
+            (Array.aset! stats-words lo-idx (Uint32.+ cur-lo lo-part))
+            (Array.aset! stats-words hi-idx (Uint32.+ cur-hi hi-part)))))))
+)

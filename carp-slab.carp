@@ -1,0 +1,8 @@
+;; =============================================================================
+;; carp-slab / carp-slab.carp
+;; Payload-Agnostic Bucketed `SlabPool` & GPU-Compatible `RingPool` Allocators
+;; =============================================================================
+
+(load "slab_pool.carp")
+(load "ring_pool.carp")
+(load "slab_wgsl.carp")

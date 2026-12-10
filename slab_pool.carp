@@ -1,0 +1,187 @@
+;; =============================================================================
+;; carp-slab / slab_pool.carp
+;; Payload-Agnostic Bucketed Slab Allocator (`SlabPool`) over Flat `Uint32` Buffers
+;;
+;; Parameterized strictly by:
+;;   - `stride-words`: `Uint32` words per logical slot (1, 3, 4, 16, 64, ...)
+;;   - `max-class`:    max contiguous run size `1..max-class` (e.g. 64)
+;;
+;; Zero knowledge of trees, voxels, SDFs, or materials. Slot `0` is always a
+;; zeroed NULL sentinel; valid allocated base slot indices are strictly `>= 1`.
+;; =============================================================================
+
+(relative-include "slab_bits.h")
+
+(deftemplate cslab-arr-ptr (Fn [(Ref (Array Uint32))] (Ptr Uint32))
+  "uint32_t* $NAME(Array* a)"
+  "$DECL { return (uint32_t*)a->data; }")
+
+(deftemplate cslab-zero! (Fn [(Ptr Uint32) Int Int] ())
+  "void $NAME(uint32_t* p, int off, int cnt)"
+  "$DECL { cslab_zero_u32(p, off, cnt); }")
+
+(deftemplate cslab-fill! (Fn [(Ptr Uint32) Int Int Uint32] ())
+  "void $NAME(uint32_t* p, int off, int cnt, uint32_t v)"
+  "$DECL { cslab_fill_u32(p, off, cnt, v); }")
+
+(deftemplate cslab-copy! (Fn [(Ptr Uint32) Int (Ptr Uint32) Int Int] ())
+  "void $NAME(uint32_t* d, int doff, uint32_t* s, int soff, int cnt)"
+  "$DECL { cslab_copy_u32(d, doff, s, soff, cnt); }")
+
+(deftemplate cslab-i2u (Fn [Int] Uint32)
+  "uint32_t $NAME(int v)" "$DECL { return cslab_int_to_u32(v); }")
+
+(deftemplate cslab-u2i (Fn [Uint32] Int)
+  "int $NAME(uint32_t v)" "$DECL { return cslab_u32_to_int(v); }")
+
+(deftemplate cslab-next-pow2 (Fn [Int] Int)
+  "int $NAME(int n)" "$DECL { return cslab_next_pow2(n); }")
+
+(deftype SlabPool [
+  words        (Array Uint32) ;; Contiguous GPU-uploadable buffer (`slot_cap * stride_words`)
+  stride-words Int            ;; Words per slot (>= 1)
+  max-class    Int            ;; Largest bucketed run length (>= 1)
+  slot-top     Int            ;; High-water mark in slots (starts at 1; slot 0 is NULL)
+  live-slots   Int            ;; Active slots across all live runs
+  live-runs    Int            ;; Active allocated runs
+  free-heads   (Array Int)    ;; Intrusive O(1) free-list head per class `1..max-class` (-1 = empty)
+])
+
+(defmodule SlabPool
+  (defn- u32-zero [] (Uint32.from-long 0l))
+
+  (defn new [stride-words max-class init-slot-cap]
+    (let [st   (if (> stride-words 1) stride-words 1)
+          mc   (if (> max-class 1) max-class 1)
+          scap (if (> init-slot-cap (+ mc 2)) init-slot-cap (+ mc 64))
+          wcap (* scap st)
+          buf  (Array.replicate wcap &(u32-zero))
+          fh   (Array.replicate (+ mc 1) &-1)]
+      (SlabPool.init buf st mc 1 0 0 fh)))
+
+  (defn clear! [pool]
+    (let [st @(SlabPool.stride-words pool)
+          mc @(SlabPool.max-class pool)
+          p  (cslab-arr-ptr (SlabPool.words pool))]
+      (do
+        (cslab-zero! p 0 st)
+        (for [c 0 (+ mc 1)]
+          (Array.aset! (SlabPool.free-heads pool) c -1))
+        (SlabPool.set-slot-top! pool 1)
+        (SlabPool.set-live-slots! pool 0)
+        (SlabPool.set-live-runs! pool 0))))
+
+  (defn slot-capacity [pool]
+    (/ (Array.length (SlabPool.words pool)) @(SlabPool.stride-words pool)))
+
+  (defn word-offset [pool slot]
+    (* slot @(SlabPool.stride-words pool)))
+
+  (defn raw-ptr [pool]
+    (cslab-arr-ptr (SlabPool.words pool)))
+
+  (defn upload-word-count [pool]
+    (* @(SlabPool.slot-top pool) @(SlabPool.stride-words pool)))
+
+  (defn upload-byte-size [pool]
+    (* (upload-word-count pool) 4))
+
+  (defn- ensure-slot-cap! [pool needed-slots]
+    (let [cur-cap (slot-capacity pool)]
+      (when (> needed-slots cur-cap)
+        (let [st      @(SlabPool.stride-words pool)
+              used-w  (* @(SlabPool.slot-top pool) st)
+              new-cap (let [d (* cur-cap 2)] (if (> d needed-slots) d (+ needed-slots 64)))
+              new-w   (* new-cap st)
+              nbuf    (Array.replicate new-w &(u32-zero))]
+          (do
+            (cslab-copy! (cslab-arr-ptr &nbuf) 0 (cslab-arr-ptr (SlabPool.words pool)) 0 used-w)
+            (SlabPool.set-words! pool nbuf))))))
+
+  ;; Allocate a contiguous run of `run-len` slots (`1 .. max-class`), zero-initialized.
+  ;; Returns base slot index (`>= 1`), or `0` if `run-len <= 0` or `> max-class`.
+  (defn alloc! [pool run-len]
+    (let [mc @(SlabPool.max-class pool)]
+      (if (or (<= run-len 0) (> run-len mc))
+        0
+        (let [st   @(SlabPool.stride-words pool)
+              head @(Array.unsafe-nth (SlabPool.free-heads pool) run-len)]
+          (if (>= head 1)
+            (let [woff (* head st)
+                  nxt  (cslab-u2i @(Array.unsafe-nth (SlabPool.words pool) woff))]
+              (do
+                (Array.aset! (SlabPool.free-heads pool) run-len nxt)
+                (cslab-zero! (cslab-arr-ptr (SlabPool.words pool)) woff (* run-len st))
+                (SlabPool.set-live-slots! pool (+ @(SlabPool.live-slots pool) run-len))
+                (SlabPool.set-live-runs! pool (+ @(SlabPool.live-runs pool) 1))
+                head))
+            (let [top  @(SlabPool.slot-top pool)
+                  ntop (+ top run-len)]
+              (do
+                (ensure-slot-cap! pool ntop)
+                (cslab-zero! (cslab-arr-ptr (SlabPool.words pool)) (* top st) (* run-len st))
+                (SlabPool.set-slot-top! pool ntop)
+                (SlabPool.set-live-slots! pool (+ @(SlabPool.live-slots pool) run-len))
+                (SlabPool.set-live-runs! pool (+ @(SlabPool.live-runs pool) 1))
+                top)))))))
+
+  ;; Return a `run-len` block starting at `base-slot` to its size-class O(1) free-list.
+  (defn free! [pool base-slot run-len]
+    (let [mc @(SlabPool.max-class pool)]
+      (when (and (>= base-slot 1) (and (>= run-len 1) (<= run-len mc)))
+        (let [st   @(SlabPool.stride-words pool)
+              woff (* base-slot st)
+              prev @(Array.unsafe-nth (SlabPool.free-heads pool) run-len)]
+          (do
+            (cslab-zero! (cslab-arr-ptr (SlabPool.words pool)) woff (* run-len st))
+            (Array.aset! (SlabPool.words pool) woff (cslab-i2u prev))
+            (Array.aset! (SlabPool.free-heads pool) run-len base-slot)
+            (SlabPool.set-live-slots! pool (- @(SlabPool.live-slots pool) run-len))
+            (SlabPool.set-live-runs! pool (- @(SlabPool.live-runs pool) 1)))))))
+
+  (defn read-word [pool slot sub-word]
+    @(Array.unsafe-nth (SlabPool.words pool) (+ (* slot @(SlabPool.stride-words pool)) sub-word)))
+
+  (defn write-word! [pool slot sub-word val]
+    (Array.aset! (SlabPool.words pool) (+ (* slot @(SlabPool.stride-words pool)) sub-word) val))
+
+  (defn fill-slot! [pool slot val]
+    (let [st @(SlabPool.stride-words pool)]
+      (cslab-fill! (cslab-arr-ptr (SlabPool.words pool)) (* slot st) st val)))
+
+  (defn copy-slots! [pool dst-slot src-slot slot-count]
+    (when (> slot-count 0)
+      (let [st  @(SlabPool.stride-words pool)
+            raw (cslab-arr-ptr (SlabPool.words pool))]
+        (cslab-copy! raw (* dst-slot st) raw (* src-slot st) (* slot-count st)))))
+
+  ;; Resize a contiguous run while copying `copy-prefix`, `copy-suffix` around an insertion/removal point.
+  ;; Handy for sparse bitmask `POPCNT` rank arrays (inserting/removing 1 slot in `1..64`).
+  (defn insert-slot-in-run! [pool old-base old-len insert-rank]
+    (let [new-len  (+ old-len 1)
+          new-base (alloc! pool new-len)]
+      (do
+        (when (> old-base 0)
+          (do
+            (when (> insert-rank 0)
+              (copy-slots! pool new-base old-base insert-rank))
+            (when (< insert-rank old-len)
+              (copy-slots! pool (+ new-base (+ insert-rank 1)) (+ old-base insert-rank) (- old-len insert-rank)))
+            (free! pool old-base old-len)))
+        new-base)))
+
+  (defn remove-slot-in-run! [pool old-base old-len remove-rank]
+    (if (<= old-len 1)
+      (do
+        (when (> old-base 0) (free! pool old-base old-len))
+        0)
+      (let [new-len  (- old-len 1)
+            new-base (alloc! pool new-len)]
+        (do
+          (when (> remove-rank 0)
+            (copy-slots! pool new-base old-base remove-rank))
+          (when (< (+ remove-rank 1) old-len)
+            (copy-slots! pool (+ new-base remove-rank) (+ old-base (+ remove-rank 1)) (- old-len (+ remove-rank 1))))
+          (free! pool old-base old-len)
+          new-base))))
+)
