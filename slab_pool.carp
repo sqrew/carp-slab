@@ -10,11 +10,8 @@
 ;; zeroed NULL sentinel; valid allocated base slot indices are strictly `>= 1`.
 ;; =============================================================================
 
+(load-once "carp_interop.carp")
 (relative-include "slab_bits.h")
-
-(deftemplate cslab-arr-ptr (Fn [(Ref (Array Uint32))] (Ptr Uint32))
-  "uint32_t* $NAME(Array* a)"
-  "$DECL { return (uint32_t*)a->data; }")
 
 (deftemplate cslab-zero! (Fn [(Ptr Uint32) Int Int] ())
   "void $NAME(uint32_t* p, int off, int cnt)"
@@ -27,12 +24,6 @@
 (deftemplate cslab-copy! (Fn [(Ptr Uint32) Int (Ptr Uint32) Int Int] ())
   "void $NAME(uint32_t* d, int doff, uint32_t* s, int soff, int cnt)"
   "$DECL { cslab_copy_u32(d, doff, s, soff, cnt); }")
-
-(deftemplate cslab-i2u (Fn [Int] Uint32)
-  "uint32_t $NAME(int v)" "$DECL { return cslab_int_to_u32(v); }")
-
-(deftemplate cslab-u2i (Fn [Uint32] Int)
-  "int $NAME(uint32_t v)" "$DECL { return cslab_u32_to_int(v); }")
 
 (deftemplate cslab-next-pow2 (Fn [Int] Int)
   "int $NAME(int n)" "$DECL { return cslab_next_pow2(n); }")
@@ -62,7 +53,7 @@
   (defn clear! [pool]
     (let [st @(SlabPool.stride-words pool)
           mc @(SlabPool.max-class pool)
-          p  (cslab-arr-ptr (SlabPool.words pool))]
+          p  (cinterop-u32-arr-ptr (SlabPool.words pool))]
       (do
         (cslab-zero! p 0 st)
         (for [c 0 (+ mc 1)]
@@ -78,7 +69,7 @@
     (* slot @(SlabPool.stride-words pool)))
 
   (defn raw-ptr [pool]
-    (cslab-arr-ptr (SlabPool.words pool)))
+    (cinterop-u32-arr-ptr (SlabPool.words pool)))
 
   (defn upload-word-count [pool]
     (* @(SlabPool.slot-top pool) @(SlabPool.stride-words pool)))
@@ -95,7 +86,7 @@
               new-w   (* new-cap st)
               nbuf    (Array.replicate new-w &(u32-zero))]
           (do
-            (cslab-copy! (cslab-arr-ptr &nbuf) 0 (cslab-arr-ptr (SlabPool.words pool)) 0 used-w)
+            (cslab-copy! (cinterop-u32-arr-ptr &nbuf) 0 (cinterop-u32-arr-ptr (SlabPool.words pool)) 0 used-w)
             (SlabPool.set-words! pool nbuf))))))
 
   ;; Allocate a contiguous run of `run-len` slots (`1 .. max-class`), zero-initialized.
@@ -108,10 +99,10 @@
               head @(Array.unsafe-nth (SlabPool.free-heads pool) run-len)]
           (if (>= head 1)
             (let [woff (* head st)
-                  nxt  (cslab-u2i @(Array.unsafe-nth (SlabPool.words pool) woff))]
+                  nxt  (cinterop-u2i @(Array.unsafe-nth (SlabPool.words pool) woff))]
               (do
                 (Array.aset! (SlabPool.free-heads pool) run-len nxt)
-                (cslab-zero! (cslab-arr-ptr (SlabPool.words pool)) woff (* run-len st))
+                (cslab-zero! (cinterop-u32-arr-ptr (SlabPool.words pool)) woff (* run-len st))
                 (SlabPool.set-live-slots! pool (+ @(SlabPool.live-slots pool) run-len))
                 (SlabPool.set-live-runs! pool (+ @(SlabPool.live-runs pool) 1))
                 head))
@@ -119,7 +110,7 @@
                   ntop (+ top run-len)]
               (do
                 (ensure-slot-cap! pool ntop)
-                (cslab-zero! (cslab-arr-ptr (SlabPool.words pool)) (* top st) (* run-len st))
+                (cslab-zero! (cinterop-u32-arr-ptr (SlabPool.words pool)) (* top st) (* run-len st))
                 (SlabPool.set-slot-top! pool ntop)
                 (SlabPool.set-live-slots! pool (+ @(SlabPool.live-slots pool) run-len))
                 (SlabPool.set-live-runs! pool (+ @(SlabPool.live-runs pool) 1))
@@ -133,8 +124,8 @@
               woff (* base-slot st)
               prev @(Array.unsafe-nth (SlabPool.free-heads pool) run-len)]
           (do
-            (cslab-zero! (cslab-arr-ptr (SlabPool.words pool)) woff (* run-len st))
-            (Array.aset! (SlabPool.words pool) woff (cslab-i2u prev))
+            (cslab-zero! (cinterop-u32-arr-ptr (SlabPool.words pool)) woff (* run-len st))
+            (Array.aset! (SlabPool.words pool) woff (cinterop-i2u prev))
             (Array.aset! (SlabPool.free-heads pool) run-len base-slot)
             (SlabPool.set-live-slots! pool (- @(SlabPool.live-slots pool) run-len))
             (SlabPool.set-live-runs! pool (- @(SlabPool.live-runs pool) 1)))))))
@@ -147,12 +138,12 @@
 
   (defn fill-slot! [pool slot val]
     (let [st @(SlabPool.stride-words pool)]
-      (cslab-fill! (cslab-arr-ptr (SlabPool.words pool)) (* slot st) st val)))
+      (cslab-fill! (cinterop-u32-arr-ptr (SlabPool.words pool)) (* slot st) st val)))
 
   (defn copy-slots! [pool dst-slot src-slot slot-count]
     (when (> slot-count 0)
       (let [st  @(SlabPool.stride-words pool)
-            raw (cslab-arr-ptr (SlabPool.words pool))]
+            raw (cinterop-u32-arr-ptr (SlabPool.words pool))]
         (cslab-copy! raw (* dst-slot st) raw (* src-slot st) (* slot-count st)))))
 
   ;; Resize a contiguous run while copying `copy-prefix`, `copy-suffix` around an insertion/removal point.

@@ -94,16 +94,16 @@
           ;; Grow Sparse Rank Run 1 -> 2 -> 3 -> 2 -> 1 -> 0 and verify O(1) bucket recycling
           (let [r1 (SlabPool.insert-slot-in-run! &pool 0 0 0)]
             (do
-              (SlabPool.write-word! &pool r1 0 (cslab-i2u 111))
-              (SlabPool.write-word! &pool r1 2 (cslab-i2u 999))
+              (SlabPool.write-word! &pool r1 0 (cinterop-i2u 111))
+              (SlabPool.write-word! &pool r1 2 (cinterop-i2u 999))
               (let [r2 (SlabPool.insert-slot-in-run! &pool r1 1 0)]
                 (do
-                  (SlabPool.write-word! &pool r2 0 (cslab-i2u 222))
-                  (set! state (Test.assert-equal &state 222 (cslab-u2i (SlabPool.read-word &pool r2 0))
+                  (SlabPool.write-word! &pool r2 0 (cinterop-i2u 222))
+                  (set! state (Test.assert-equal &state 222 (cinterop-u2i (SlabPool.read-word &pool r2 0))
                                 "Inserted rank-0 slot holds new word"))
-                  (set! state (Test.assert-equal &state 111 (cslab-u2i (SlabPool.read-word &pool (+ r2 1) 0))
+                  (set! state (Test.assert-equal &state 111 (cinterop-u2i (SlabPool.read-word &pool (+ r2 1) 0))
                                 "Shifted rank-1 slot preserved word 0"))
-                  (set! state (Test.assert-equal &state 999 (cslab-u2i (SlabPool.read-word &pool (+ r2 1) 2))
+                  (set! state (Test.assert-equal &state 999 (cinterop-u2i (SlabPool.read-word &pool (+ r2 1) 2))
                                 "Shifted rank-1 slot preserved word 2"))
                   (set! state (Test.assert-equal &state 2 @(SlabPool.live-slots &pool)
                                 "Old run-1 freed during insert-slot-in-run!"))
@@ -116,14 +116,14 @@
                                     "Class-1 bucket recycles freed slot r1 in O(1)"))
                       (set! state (Test.assert-equal &state top-before @(SlabPool.slot-top &pool)
                                     "Recycled allocation causes 0 high-water growth"))
-                      (set! state (Test.assert-equal &state 0 (cslab-u2i (SlabPool.read-word &pool reused 0))
+                      (set! state (Test.assert-equal &state 0 (cinterop-u2i (SlabPool.read-word &pool reused 0))
                                     "Recycled slot is cleanly zero-initialized"))
                       (SlabPool.free! &pool reused 1)))
 
                   ;; Shrink r2 (len 2) -> r1b (len 1) -> 0
                   (let [r1b (SlabPool.remove-slot-in-run! &pool r2 2 0)]
                     (do
-                      (set! state (Test.assert-equal &state 111 (cslab-u2i (SlabPool.read-word &pool r1b 0))
+                      (set! state (Test.assert-equal &state 111 (cinterop-u2i (SlabPool.read-word &pool r1b 0))
                                     "Removing rank-0 preserves rank-1 element"))
                       (let [r0 (SlabPool.remove-slot-in-run! &pool r1b 1 0)]
                         (do
@@ -138,11 +138,11 @@
               (for [i 0 100]
                 (let [s (SlabPool.alloc! &pool 16)]
                   (do
-                    (SlabPool.fill-slot! &pool s (cslab-i2u (+ i 1)))
+                    (SlabPool.fill-slot! &pool s (cinterop-i2u (+ i 1)))
                     (Array.aset-uninitialized! &handles i s))))
               (set! state (Test.assert-equal &state 1600 @(SlabPool.live-slots &pool)
                             "100 x 16-slot runs tracked after buffer growth"))
-              (set! state (Test.assert-equal &state 77 (cslab-u2i (SlabPool.read-word &pool @(Array.unsafe-nth &handles 76) 2))
+              (set! state (Test.assert-equal &state 77 (cinterop-u2i (SlabPool.read-word &pool @(Array.unsafe-nth &handles 76) 2))
                             "Data intact across 2x buffer reallocations"))
               (for [i 0 100]
                 (SlabPool.free! &pool @(Array.unsafe-nth &handles i) 16))
@@ -159,7 +159,7 @@
               (for [i 0 15]
                 (let [id (RingPool.alloc! &rpool)]
                   (do
-                    (RingPool.write-word! &rpool id 63 (cslab-i2u (+ id 500)))
+                    (RingPool.write-word! &rpool id 63 (cinterop-i2u (+ id 500)))
                     (Array.aset-uninitialized! &ids i id))))
               (set! state (Test.assert-equal &state 0 (RingPool.available &rpool)
                             "RingPool exhausted after 15 allocations"))

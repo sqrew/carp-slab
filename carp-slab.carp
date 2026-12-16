@@ -1,8 +1,9 @@
 ;; =============================================================================
 ;; carp-slab / carp-slab.carp
-;; Payload-Agnostic Bucketed `SlabPool` & GPU-Compatible `RingPool` Allocators
+;; Shared C Interop / `f16x2` Codec + Payload-Agnostic `SlabPool` & `RingPool`
 ;; =============================================================================
 
-(load "slab_pool.carp")
-(load "ring_pool.carp")
-(load "slab_wgsl.carp")
+(load-once "carp_interop.carp")
+(load-once "slab_pool.carp")
+(load-once "ring_pool.carp")
+(load-once "slab_wgsl.carp")

@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include <string.h>
+#include "carp_interop.h"
 
 static inline void cslab_zero_u32(uint32_t* base, int word_offset, int word_count) {
     if (word_count > 0) {
@@ -22,14 +23,6 @@ static inline void cslab_copy_u32(uint32_t* dst, int dst_off, const uint32_t* sr
     if (word_count > 0) {
         memmove(dst + dst_off, src + src_off, (size_t)word_count * sizeof(uint32_t));
     }
-}
-
-static inline uint32_t cslab_int_to_u32(int v) {
-    return (uint32_t)v;
-}
-
-static inline int cslab_u32_to_int(uint32_t v) {
-    return (int)v;
 }
 
 static inline int cslab_next_pow2(int n) {

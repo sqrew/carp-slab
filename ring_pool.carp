@@ -29,7 +29,7 @@
       (do
         ;; Populate slots `1 .. cap - 1` into `free-ring[0 .. cap - 2]`
         (for [i 0 msk]
-          (Array.aset! &ring i (cslab-i2u (+ i 1))))
+          (Array.aset! &ring i (cinterop-i2u (+ i 1))))
         (RingPool.init wbuf ring sw cap msk 0 msk))))
 
   (defn reset! [pool]
@@ -37,9 +37,9 @@
           cap @(RingPool.cap-pow2 pool)
           msk @(RingPool.mask pool)]
       (do
-        (cslab-zero! (cslab-arr-ptr (RingPool.words pool)) 0 (* cap sw))
+        (cslab-zero! (cinterop-u32-arr-ptr (RingPool.words pool)) 0 (* cap sw))
         (for [i 0 msk]
-          (Array.aset! (RingPool.free-ring pool) i (cslab-i2u (+ i 1))))
+          (Array.aset! (RingPool.free-ring pool) i (cinterop-i2u (+ i 1))))
         (Array.aset! (RingPool.free-ring pool) msk (u32-zero))
         (RingPool.set-head! pool 0)
         (RingPool.set-tail! pool msk))))
@@ -60,11 +60,11 @@
       (if (>= h t)
         0
         (let [idx  (Int.bit-and h @(RingPool.mask pool))
-              slot (cslab-u2i @(Array.unsafe-nth (RingPool.free-ring pool) idx))
+              slot (cinterop-u2i @(Array.unsafe-nth (RingPool.free-ring pool) idx))
               sw   @(RingPool.slot-words pool)]
           (do
             (RingPool.set-head! pool (+ h 1))
-            (cslab-zero! (cslab-arr-ptr (RingPool.words pool)) (* slot sw) sw)
+            (cslab-zero! (cinterop-u32-arr-ptr (RingPool.words pool)) (* slot sw) sw)
             slot)))))
 
   ;; O(1) ring push; ignores out-of-range or NULL (`0`) slots.
@@ -78,8 +78,8 @@
             (let [idx (Int.bit-and t msk)
                   sw  @(RingPool.slot-words pool)]
               (do
-                (cslab-zero! (cslab-arr-ptr (RingPool.words pool)) (* slot sw) sw)
-                (Array.aset! (RingPool.free-ring pool) idx (cslab-i2u slot))
+                (cslab-zero! (cinterop-u32-arr-ptr (RingPool.words pool)) (* slot sw) sw)
+                (Array.aset! (RingPool.free-ring pool) idx (cinterop-i2u slot))
                 (RingPool.set-tail! pool (+ t 1)))))))))
 
   (defn word-offset [pool slot]
@@ -93,17 +93,17 @@
 
   (defn zero-slot! [pool slot]
     (let [sw @(RingPool.slot-words pool)]
-      (cslab-zero! (cslab-arr-ptr (RingPool.words pool)) (* slot sw) sw)))
+      (cslab-zero! (cinterop-u32-arr-ptr (RingPool.words pool)) (* slot sw) sw)))
 
   (defn fill-slot! [pool slot val]
     (let [sw @(RingPool.slot-words pool)]
-      (cslab-fill! (cslab-arr-ptr (RingPool.words pool)) (* slot sw) sw val)))
+      (cslab-fill! (cinterop-u32-arr-ptr (RingPool.words pool)) (* slot sw) sw val)))
 
   (defn raw-ptr [pool]
-    (cslab-arr-ptr (RingPool.words pool)))
+    (cinterop-u32-arr-ptr (RingPool.words pool)))
 
   (defn ring-ptr [pool]
-    (cslab-arr-ptr (RingPool.free-ring pool)))
+    (cinterop-u32-arr-ptr (RingPool.free-ring pool)))
 
   (defn byte-size [pool]
     (* (Array.length (RingPool.words pool)) 4))
@@ -125,8 +125,8 @@
   (defn accumulate-split52! [stats-words lo-idx hi-idx wg-q12-sum]
     (let [z (u32-zero)]
       (when (not (Uint32.= wg-q12-sum z))
-        (let [lo-part (Uint32.bit-and wg-q12-sum (cslab-i2u 4095))
-              hi-part (Uint32.bit-shift-right wg-q12-sum (cslab-i2u 12))
+        (let [lo-part (Uint32.bit-and wg-q12-sum (cinterop-i2u 4095))
+              hi-part (Uint32.bit-shift-right wg-q12-sum (cinterop-i2u 12))
               cur-lo  @(Array.unsafe-nth stats-words lo-idx)
               cur-hi  @(Array.unsafe-nth stats-words hi-idx)]
           (do

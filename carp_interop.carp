@@ -1,0 +1,55 @@
+;; =============================================================================
+;; carp-slab / carp_interop.carp
+;; Canonical Polymorphic-Lifetime `Array.data` Pointer Extractors, Scalar Casts,
+;; Buffer Slot Offset Bridges, & IEEE-754 `f16x2` (`pack2x16float`) Primitives.
+;; =============================================================================
+
+(relative-include "carp_interop.h")
+
+(deftemplate cinterop-u32-arr-ptr (Fn [(Ref (Array Uint32) q)] (Ptr Uint32))
+  "uint32_t* $NAME(Array* a)" "$DECL { return (uint32_t*)a->data; }")
+
+(deftemplate cinterop-f32-arr-ptr (Fn [(Ref (Array Float) q)] (Ptr Float))
+  "float* $NAME(Array* a)" "$DECL { return (float*)a->data; }")
+
+(deftemplate cinterop-f64-arr-ptr (Fn [(Ref (Array Double) q)] (Ptr Double))
+  "double* $NAME(Array* a)" "$DECL { return (double*)a->data; }")
+
+(deftemplate cinterop-i32-arr-ptr (Fn [(Ref (Array Int) q)] (Ptr Int))
+  "int* $NAME(Array* a)" "$DECL { return (int*)a->data; }")
+
+(deftemplate cinterop-i64-arr-ptr (Fn [(Ref (Array Long) q)] (Ptr Long))
+  "int64_t* $NAME(Array* a)" "$DECL { return (int64_t*)a->data; }")
+
+(deftemplate cinterop-u8-arr-ptr (Fn [(Ref (Array Byte) q)] (Ptr Byte))
+  "uint8_t* $NAME(Array* a)" "$DECL { return (uint8_t*)a->data; }")
+
+(deftemplate cinterop-i32-ref-ptr (Fn [(Ref Int q)] (Ptr Int))
+  "int* $NAME(int* p)" "$DECL { return p; }")
+
+(deftemplate cinterop-f64-ref-ptr (Fn [(Ref Double q)] (Ptr Double))
+  "double* $NAME(double* p)" "$DECL { return p; }")
+
+(deftemplate cinterop-u32-arr-as-f32-ptr (Fn [(Ref (Array Uint32) q)] (Ptr Float))
+  "float* $NAME(Array* a)" "$DECL { return (float*)a->data; }")
+
+(deftemplate cinterop-u32-slot-as-f32-ptr (Fn [(Ref (Array Uint32) q) Int] (Ptr Float))
+  "float* $NAME(Array* a, int word_off)" "$DECL { return (float*)((uint32_t*)a->data + (size_t)word_off); }")
+
+(deftemplate cinterop-f32-slot-ptr (Fn [(Ref (Array Float) q) Int] (Ptr Float))
+  "float* $NAME(Array* a, int flt_off)" "$DECL { return ((float*)a->data) + (size_t)flt_off; }")
+
+(deftemplate cinterop-i2u (Fn [Int] Uint32)
+  "uint32_t $NAME(int v)" "$DECL { return (uint32_t)v; }")
+
+(deftemplate cinterop-u2i (Fn [Uint32] Int)
+  "int $NAME(uint32_t v)" "$DECL { return (int)v; }")
+
+(deftemplate cinterop-d2f (Fn [Double] Float)
+  "float $NAME(double x)" "$DECL { return (float)x; }")
+
+(deftemplate cinterop-f2d (Fn [Float] Double)
+  "double $NAME(float x)" "$DECL { return (double)x; }")
+
+(deftemplate cinterop-pack2x16 (Fn [Float Float] Uint32)
+  "uint32_t $NAME(float lo, float hi)" "$DECL { return cinterop_pack2x16(lo, hi); }")
